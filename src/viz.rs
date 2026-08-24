@@ -151,13 +151,57 @@ fn no_color() -> bool {
     *NC.get_or_init(|| std::env::var_os("NO_COLOR").is_some())
 }
 
-/// Pick the dark-bg or light-bg color; empty when NO_COLOR is set.
+/// Does this terminal understand 24-bit "truecolor" escapes? Apple's
+/// Terminal.app does NOT (it mangles `38;2;R;G;B` — the flower renders as
+/// solid blue blocks there), so anything that isn't explicitly truecolor gets
+/// the 256-color fallback below, which every modern terminal renders right.
+fn truecolor() -> bool {
+    use std::sync::OnceLock;
+    static TC: OnceLock<bool> = OnceLock::new();
+    *TC.get_or_init(|| {
+        if let Some(ct) = std::env::var_os("COLORTERM") {
+            let ct = ct.to_string_lossy().to_ascii_lowercase();
+            if ct.contains("truecolor") || ct.contains("24bit") {
+                return true;
+            }
+        }
+        // iTerm2 supports truecolor even without COLORTERM; Apple_Terminal never does.
+        matches!(
+            std::env::var("TERM_PROGRAM").as_deref(),
+            Ok("iTerm.app") | Ok("WezTerm") | Ok("ghostty")
+        )
+    })
+}
+
+/// Nearest xterm-256 index for an RGB color (6x6x6 cube + grayscale ramp).
+fn xterm256(r: u8, g: u8, b: u8) -> u8 {
+    let to6 = |v: u8| -> u8 {
+        if v < 48 { 0 } else if v < 115 { 1 } else { ((v as u16 - 35) / 40) as u8 }
+    };
+    let (cr, cg, cb) = (to6(r), to6(g), to6(b));
+    let cube = 16 + 36 * cr + 6 * cg + cb;
+    let back = |c: u8| -> i32 { if c == 0 { 0 } else { (c as i32) * 40 + 55 } };
+    let cube_err = (back(cr) - r as i32).pow(2) + (back(cg) - g as i32).pow(2) + (back(cb) - b as i32).pow(2);
+    // grayscale ramp 232..255 (8, 18, .. 238)
+    let avg = (r as i32 + g as i32 + b as i32) / 3;
+    let gi = ((avg - 8).max(0) / 10).min(23);
+    let gv = 8 + gi * 10;
+    let gray_err = (gv - r as i32).pow(2) + (gv - g as i32).pow(2) + (gv - b as i32).pow(2);
+    if gray_err < cube_err { (232 + gi) as u8 } else { cube }
+}
+
+/// Pick the dark-bg or light-bg color; empty when NO_COLOR is set. Truecolor
+/// where supported, nearest 256-color elsewhere (same flower on every Mac).
 fn fg(dark: (u8, u8, u8), light: (u8, u8, u8)) -> String {
     if no_color() {
         return String::new();
     }
     let (r, g, b) = if light_mode() { light } else { dark };
-    format!("\x1b[38;2;{r};{g};{b}m")
+    if truecolor() {
+        format!("\x1b[38;2;{r};{g};{b}m")
+    } else {
+        format!("\x1b[38;5;{}m", xterm256(r, g, b))
+    }
 }
 
 // ---- palette: muted botanical. Each color carries a dark-bg pastel and a
