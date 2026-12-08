@@ -822,8 +822,23 @@ fn read_arch(dir: &Path) -> Option<String> {
         .or_else(|| v["architectures"][0].as_str().map(String::from))
 }
 
+/// `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`) as a curl auth header, for gated
+/// Hugging Face repos. Only sent to huggingface.co, never to other hosts.
+fn hf_auth_args(url: &str) -> Vec<String> {
+    if !url.starts_with("https://huggingface.co/") {
+        return Vec::new();
+    }
+    std::env::var("HF_TOKEN")
+        .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| vec!["-H".to_string(), format!("Authorization: Bearer {}", t.trim())])
+        .unwrap_or_default()
+}
+
 fn curl_string(url: &str) -> Result<String, String> {
     let out = Command::new("curl")
+        .args(hf_auth_args(url))
         .args(["-fsSL", url])
         .output()
         .map_err(|e| format!("curl not available: {e}"))?;
@@ -835,6 +850,7 @@ fn curl_string(url: &str) -> Result<String, String> {
 
 fn curl_file(url: &str, dest: &Path) -> Result<(), String> {
     let status = Command::new("curl")
+        .args(hf_auth_args(url))
         .args(["-fL", "--progress-bar", "-o"])
         .arg(dest)
         .arg(url)
