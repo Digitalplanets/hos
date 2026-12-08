@@ -93,6 +93,7 @@ flwr run my-model -p "Name three primary colors."   # one-shot, prints and exits
 | `--top-p <P>` | 0.95 | Nucleus cutoff. |
 | `--seed <S>` | 42 | RNG seed. |
 | `--gpu` | off | Use the Metal GPU backend (Apple Silicon, supported arches). |
+| `--ctx N` | model's window, max 32768 | Context window for qwen3.5-family models (also `HOS_CTX`). Clamped to the model's trained window; a longer prompt keeps its most recent tokens. |
 | `--think` | off | Reasoning models (qwen3.5): show the model's thinking before the answer. Off by default so a casual question gets an answer, not a reasoning trace. |
 | `--effort low\|medium\|xhigh` | low | Reasoning depth when thinking is on (implies `--think`). |
 | `--hide-thinking` | — | Reason, but print only the answer. |

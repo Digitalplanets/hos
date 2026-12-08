@@ -78,8 +78,8 @@ and an HTTP server. Run `flwr` with no arguments for the built-in usage summary.
 ### Commands
 
 ```
-flwr run <model> [--cpu] [-p "prompt"] [-n N] [--temp T] [--seed S] [--think] [--effort low|medium|xhigh]
-flwr serve <model> [--cpu] [--host 127.0.0.1] [--port 11434]
+flwr run <model> [--cpu] [--ctx N] [-p "prompt"] [-n N] [--temp T] [--seed S] [--think] [--effort low|medium|xhigh]
+flwr serve <model> [--cpu] [--ctx N] [--host 127.0.0.1] [--port 11434]
 flwr pull <hf-repo | gguf-url> [--revision main] [--name X]
 flwr list
 flwr show <name>
@@ -119,6 +119,7 @@ The search path, in order:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--cpu` | — | Force the CPU path. On Apple Silicon the Metal GPU backend is the default; elsewhere CPU is the only path. |
+| `--ctx N` | model's window, max 32768 | Context window for qwen3.5-family models (also `HOS_CTX`). Clamped to the model's trained window; a longer prompt keeps its most recent tokens. |
 | `--think` / `--effort` | off / low | Reasoning models (qwen3.5): show the reasoning trace; `--effort low\|medium\|xhigh` sets its depth. Off by default. |
 | `-p, --prompt` | (none) | One-shot prompt instead of the interactive REPL. |
 | `-n, --n-predict` | 512 | Max tokens to generate. |

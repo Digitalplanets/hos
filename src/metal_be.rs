@@ -1870,6 +1870,70 @@ kernel void scalar_mul(
 kernel void softcap(
     device float* x [[buffer(0)]], constant float& cap [[buffer(1)]],
     uint gid [[thread_position_in_grid]]) { x[gid] = cap * tanh(x[gid] / cap); }
+
+// ---- batched causal attention prefill (qwen35) ----
+// One threadgroup per (token, head); hd threads (= head_dim <= 128), one per
+// output dim. Online-softmax over position chunks of hd scores staged in
+// threadgroup memory. q is pre-normed+roped on CPU; kc holds normed+roped K,
+// vc raw V (the same cache the CPU path writes). Gate = sigmoid(gate_logit).
+kernel void attn_prefill(
+    device const float* q    [[buffer(0)]],   // [n, nh*hd]
+    device const float* gate [[buffer(1)]],   // [n, nh*hd]
+    device const float* kc   [[buffer(2)]],   // [start+n, nkv*hd]
+    device const float* vc   [[buffer(3)]],   // [start+n, nkv*hd]
+    device float* out        [[buffer(4)]],   // [n, nh*hd]
+    constant uint& hd  [[buffer(5)]],
+    constant uint& nh  [[buffer(6)]],
+    constant uint& nkv [[buffer(7)]],
+    constant uint& start [[buffer(8)]],
+    uint2 tg  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    const uint t = tg.x, h = tg.y;
+    const uint kv_dim = nkv * hd;
+    const uint kvh = h / (nh / nkv);
+    const uint npos = start + t + 1;           // attends 0..=start+t
+    const float scale = rsqrt((float)hd);
+    threadgroup float qs[256];
+    threadgroup float sc[256];
+    threadgroup float red[8];
+    qs[tid] = q[t * nh * hd + h * hd + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = -INFINITY, l = 0.0f, acc = 0.0f;  // acc: output dim `tid`
+    for (uint base = 0; base < npos; base += hd) {
+        const uint p = base + tid;
+        float sv = -INFINITY;
+        if (p < npos) {
+            device const float* kp = kc + p * kv_dim + kvh * hd;
+            float d = 0.0f;
+            for (uint i = 0; i < hd; ++i) d += qs[i] * kp[i];
+            sv = d * scale;
+        }
+        sc[tid] = sv;
+        // chunk max: simd reduce then across simdgroups
+        float cm = simd_max(sv);
+        if ((tid & 31u) == 0u) red[tid >> 5] = cm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint nsg = (hd + 31u) >> 5;
+        float chunkmax = red[0];
+        for (uint sgi = 1; sgi < nsg; ++sgi) chunkmax = max(chunkmax, red[sgi]);
+        const float mnew = max(m, chunkmax);
+        const float rescale = (m == -INFINITY) ? 0.0f : exp(m - mnew);
+        acc *= rescale;
+        l *= rescale;
+        const uint lim = min(hd, npos - base);
+        float lsum = 0.0f;
+        for (uint j = 0; j < lim; ++j) {
+            const float wgt = exp(sc[j] - mnew);
+            lsum += wgt;
+            acc += wgt * vc[(base + j) * kv_dim + kvh * hd + tid];
+        }
+        l += lsum;
+        m = mnew;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float g = gate[t * nh * hd + h * hd + tid];
+    out[t * nh * hd + h * hd + tid] = (acc / l) * (1.0f / (1.0f + exp(-g)));
+}
 "#;
 
 pub struct Gpu {
@@ -1908,6 +1972,13 @@ pub struct Gpu {
     mm_q4k_2tok: ComputePipelineState, // efficient coalesced 2-token q4_k (verify)
     mm_q6k_2tok: ComputePipelineState, // efficient coalesced 2-token q6_k (verify)
     mm_abt_reg: ComputePipelineState,
+    attn_prefill: ComputePipelineState, // batched causal attention prefill (qwen35)
+    // grow-on-demand scratch for attn_prefill (q/gate/k/v/out)
+    ap_q: RefCell<Option<metal::Buffer>>,
+    ap_g: RefCell<Option<metal::Buffer>>,
+    ap_k: RefCell<Option<metal::Buffer>>,
+    ap_v: RefCell<Option<metal::Buffer>>,
+    ap_o: RefCell<Option<metal::Buffer>>,
     wdq: RefCell<Option<metal::Buffer>>, // f32 scratch for one dequantized weight
     px_buf: RefCell<Option<metal::Buffer>>, // persistent batched activation input scratch
     py_buf: RefCell<Option<metal::Buffer>>, // persistent batched output scratch
@@ -1936,6 +2007,50 @@ impl GpuMatrix {
     pub fn buffer(&self) -> &metal::BufferRef {
         &self.buf
     }
+}
+
+/// Can this machine's GPU run HOS's Metal kernels correctly?
+///
+/// Every kernel is written for 32-lane simdgroups (`thread_index_in_simdgroup`
+/// 0..31, `simd_sum` over 32 lanes). Apple Silicon is always 32 wide; the AMD
+/// and Intel GPUs in Intel Macs can report 64, 16 or 8, and on those the same
+/// kernels silently produce garbage instead of failing. So before any GPU path
+/// is chosen we compile a probe kernel and ask Metal for its real SIMD width.
+/// Anything other than 32 (or no Metal device at all) means: use the CPU.
+/// Checked once per process and cached; prints one line when it says no.
+pub fn gpu_usable() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let reason = (|| -> std::result::Result<(), String> {
+            let device = Device::system_default().ok_or("no Metal device found")?;
+            let src = "#include <metal_stdlib>\nusing namespace metal;\n\
+                       kernel void hos_probe(device float* y [[buffer(0)]],\n\
+                       uint i [[thread_position_in_grid]], uint l [[thread_index_in_simdgroup]]) \
+                       { y[i] = simd_sum(float(l)); }";
+            let lib = device
+                .new_library_with_source(src, &CompileOptions::new())
+                .map_err(|e| format!("Metal probe kernel failed to compile: {e}"))?;
+            let f = lib.get_function("hos_probe", None)?;
+            let p = device
+                .new_compute_pipeline_state_with_function(&f)
+                .map_err(|e| format!("Metal probe pipeline failed: {e}"))?;
+            let w = p.thread_execution_width();
+            if w != 32 {
+                return Err(format!(
+                    "{} runs {w}-wide SIMD groups; HOS's GPU kernels need 32",
+                    device.name()
+                ));
+            }
+            Ok(())
+        })();
+        match reason {
+            Ok(()) => true,
+            Err(why) => {
+                eprintln!("[hos] GPU not supported here ({why}); using CPU");
+                false
+            }
+        }
+    })
 }
 
 impl Gpu {
@@ -1971,6 +2086,7 @@ impl Gpu {
                 &lib2.get_function("deltanet", None).expect("deltanet"),
             )
             .expect("deltanet pipeline");
+        let attn_prefill_pl = pipeline(&device, &lib2, "attn_prefill");
         let conv3d_bn_relu = pipeline(&device, &lib2, "conv3d_bn_relu");
         let conv3d_bn_relu_dx = pipeline(&device, &lib2, "conv3d_bn_relu_dx");
         let unfold3d_gpu = pipeline(&device, &lib2, "unfold3d_gpu");
@@ -2039,6 +2155,12 @@ impl Gpu {
             mm_q6k_2tok,
             mm_abt_reg,
             wdq: RefCell::new(None),
+            attn_prefill: attn_prefill_pl,
+            ap_q: RefCell::new(None),
+            ap_g: RefCell::new(None),
+            ap_k: RefCell::new(None),
+            ap_v: RefCell::new(None),
+            ap_o: RefCell::new(None),
             px_buf: RefCell::new(None),
             py_buf: RefCell::new(None),
             x_buf,
@@ -2306,6 +2428,76 @@ impl Gpu {
         cmd.wait_until_completed();
 
         let ptr = ybuf.contents() as *const f32;
+        out.copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, out.len()) });
+    }
+
+    /// Batched causal attention prefill (qwen35): every token of the batch attends
+    /// its causal prefix on the GPU in one dispatch. `q`/`gate` are `[n, nh*hd]`
+    /// (q pre-normed+roped on CPU), `kc`/`vc` the first `start+n` positions of the
+    /// layer's K/V cache (K normed+roped, V raw), `out` `[n, nh*hd]`. Same math as
+    /// the CPU loop up to online-softmax accumulation order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_prefill_into(
+        &self,
+        q: &[f32],
+        gate: &[f32],
+        kc: &[f32],
+        vc: &[f32],
+        out: &mut [f32],
+        hd: usize,
+        nh: usize,
+        nkv: usize,
+        start: usize,
+        n: usize,
+    ) {
+        assert!(hd <= 256 && hd % 32 == 0, "attn_prefill: head_dim must be <=256, mult of 32");
+        assert_eq!(q.len(), n * nh * hd);
+        assert_eq!(out.len(), n * nh * hd);
+        assert_eq!(kc.len(), (start + n) * nkv * hd);
+        let ensure = |slot: &RefCell<Option<metal::Buffer>>, floats: usize| -> metal::Buffer {
+            let need = (floats * 4) as u64;
+            let mut s = slot.borrow_mut();
+            if !s.as_ref().is_some_and(|b| b.length() >= need) {
+                *s = Some(
+                    self.device
+                        .new_buffer(need, MTLResourceOptions::StorageModeShared),
+                );
+            }
+            s.as_ref().unwrap().clone()
+        };
+        let up = |buf: &metal::Buffer, d: &[f32]| unsafe {
+            std::ptr::copy_nonoverlapping(d.as_ptr(), buf.contents() as *mut f32, d.len());
+        };
+        let qb = ensure(&self.ap_q, q.len());
+        let gb = ensure(&self.ap_g, gate.len());
+        let kb = ensure(&self.ap_k, kc.len());
+        let vb = ensure(&self.ap_v, vc.len());
+        let ob = ensure(&self.ap_o, out.len());
+        up(&qb, q);
+        up(&gb, gate);
+        up(&kb, kc);
+        up(&vb, vc);
+        let (hd32, nh32, nkv32, st32) = (hd as u32, nh as u32, nkv as u32, start as u32);
+        let cmd = self.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.attn_prefill);
+        enc.set_buffer(0, Some(&qb), 0);
+        enc.set_buffer(1, Some(&gb), 0);
+        enc.set_buffer(2, Some(&kb), 0);
+        enc.set_buffer(3, Some(&vb), 0);
+        enc.set_buffer(4, Some(&ob), 0);
+        enc.set_bytes(5, 4, &hd32 as *const u32 as *const c_void);
+        enc.set_bytes(6, 4, &nh32 as *const u32 as *const c_void);
+        enc.set_bytes(7, 4, &nkv32 as *const u32 as *const c_void);
+        enc.set_bytes(8, 4, &st32 as *const u32 as *const c_void);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n as u64, nh as u64, 1),
+            MTLSize::new(hd as u64, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        let ptr = ob.contents() as *const f32;
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, out.len()) });
     }
 

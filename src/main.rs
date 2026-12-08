@@ -4525,7 +4525,8 @@ fn main() {
     let use_gpu = args.gpu
         && cfg!(target_os = "macos")
         && hos::model::Arch::detect(&g).gpu_supported()
-        && hos::model::gpu_quant_supported(&g); // HQ4/MoE have no GPU kernel -> CPU path
+        && hos::model::gpu_quant_supported(&g) // HQ4/MoE have no GPU kernel -> CPU path
+        && metal_be::gpu_usable(); // non-32-wide GPUs (Intel Macs) -> CPU path
     let gpu = if use_gpu {
         Some(metal_be::Gpu::new())
     } else {
@@ -4721,7 +4722,7 @@ fn run_qwen35(g: &Gguf, tok: &Tokenizer, args: &Args) {
         return;
     }
     eprintln!("[hos] qwen35 hybrid — EXPERIMENTAL (GPU matmuls + CPU recurrence)");
-    let gpu = if args.gpu && cfg!(target_os = "macos") {
+    let gpu = if args.gpu && cfg!(target_os = "macos") && metal_be::gpu_usable() {
         Some(metal_be::Gpu::new())
     } else {
         None

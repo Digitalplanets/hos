@@ -27,6 +27,9 @@ pub struct Cfg {
     pub rope_base: f32,
     pub rope_dim: usize,
     pub full_attn_interval: usize,
+    /// The model's trained context window (`qwen35.context_length`). The cache
+    /// actually allocated per session is `resolve_ctx`, never more than this.
+    pub context_length: usize,
     // ssm
     pub conv_kernel: usize,
     pub state_size: usize,
@@ -75,6 +78,7 @@ impl Cfg {
             rope_base: g.meta_f32(&k("rope.freq_base")).unwrap_or(1e7),
             rope_dim: g.meta_u64(&k("rope.dimension_count")).unwrap_or(64) as usize,
             full_attn_interval: g.meta_u64(&k("full_attention_interval")).unwrap_or(4) as usize,
+            context_length: g.meta_u64(&k("context_length")).unwrap_or(32768) as usize,
             conv_kernel: g.meta_u64(&k("ssm.conv_kernel")).unwrap_or(4) as usize,
             state_size: g.meta_u64(&k("ssm.state_size")).unwrap_or(128) as usize,
             group_count: g.meta_u64(&k("ssm.group_count")).unwrap_or(16) as usize,
@@ -286,26 +290,87 @@ pub struct State {
     snap_ssm: Vec<Vec<f32>>,
     snap_conv: Vec<Vec<f32>>,
     pub pos: usize,
+    /// Positions the attention caches can hold; writing past it is a bug upstream
+    /// (`ChatSession::chat` truncates prompts to fit).
+    pub max_seq: usize,
 }
 
-const MAX_SEQ: usize = 4096;
+/// Ceiling on the default attention-cache window. The f32 KV cache costs
+/// `2 * n_attn_layers * kv_dim * 4` bytes per position (~68 KB/token on the
+/// 27B: 16 attn layers, kv_dim 512), so 32k is ~2.2 GB — fine on Apple
+/// Silicon. The cap exists so a model advertising a 128k+ window doesn't
+/// allocate tens of GB unasked; go past it explicitly with `--ctx` / `HOS_CTX`.
+pub const DEFAULT_CTX_CAP: usize = 32768;
+
+/// The context window a session gets: an explicit request, else `HOS_CTX`, else
+/// the model's trained window (capped at `DEFAULT_CTX_CAP`); always clamped to
+/// the trained window and never below 512.
+pub fn resolve_ctx(cfg: &Cfg, requested: Option<usize>) -> usize {
+    let env = std::env::var("HOS_CTX").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    requested
+        .or(env)
+        .unwrap_or_else(|| cfg.context_length.min(DEFAULT_CTX_CAP))
+        .max(512)
+        .min(cfg.context_length.max(512))
+}
+
+/// Prefill stage timers (HOS_QWEN35_PREFILL_TIMING=1): nanosecond accumulators
+/// dumped once per prefill. Zero-cost when the env var is unset (one branch).
+pub mod ptime {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static ATTN_PROJ: AtomicU64 = AtomicU64::new(0);
+    pub static ATTN_CORE: AtomicU64 = AtomicU64::new(0);
+    pub static LIN_PROJ: AtomicU64 = AtomicU64::new(0);
+    pub static LIN_CORE: AtomicU64 = AtomicU64::new(0);
+    pub static FFN: AtomicU64 = AtomicU64::new(0);
+    pub static MTP_KV: AtomicU64 = AtomicU64::new(0);
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("HOS_QWEN35_PREFILL_TIMING").is_ok())
+    }
+    pub fn add(c: &AtomicU64, t: std::time::Instant) {
+        if on() {
+            c.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+    pub fn dump(n: usize, total: std::time::Instant) {
+        if !on() {
+            return;
+        }
+        let g = |c: &AtomicU64| c.swap(0, Relaxed) as f64 / 1e9;
+        let tot = total.elapsed().as_secs_f64();
+        eprintln!(
+            "[qwen35-prefill] {n} tok in {tot:.2}s ({:.1} tok/s) | attn_proj {:.2}s attn_core {:.2}s lin_proj {:.2}s lin_core {:.2}s ffn {:.2}s mtp_kv {:.2}s",
+            n as f64 / tot.max(1e-9), g(&ATTN_PROJ), g(&ATTN_CORE), g(&LIN_PROJ), g(&LIN_CORE), g(&FFN), g(&MTP_KV)
+        );
+    }
+}
 
 impl State {
+    /// Cache sized by `resolve_ctx` (env/default). Prefer `with_ctx` when the
+    /// caller already knows the window.
     pub fn new(m: &Qwen35) -> State {
+        let ctx = resolve_ctx(&m.cfg, None);
+        Self::with_ctx(m, ctx)
+    }
+
+    /// Allocate caches for exactly `max_seq` positions.
+    pub fn with_ctx(m: &Qwen35, max_seq: usize) -> State {
         let c = &m.cfg;
         let kv_dim = c.n_kv_heads * c.head_dim;
         let conv_ch = c.inner_size + 2 * c.group_count * c.state_size;
         let hv = c.inner_size / c.time_step_rank; // head_v_dim
         State {
-            k_cache: vec![vec![0.0; MAX_SEQ * kv_dim]; c.n_layers],
-            v_cache: vec![vec![0.0; MAX_SEQ * kv_dim]; c.n_layers],
+            k_cache: vec![vec![0.0; max_seq * kv_dim]; c.n_layers],
+            v_cache: vec![vec![0.0; max_seq * kv_dim]; c.n_layers],
             conv: vec![vec![0.0; conv_ch * (c.conv_kernel - 1)]; c.n_layers],
             ssm: vec![vec![0.0; c.time_step_rank * hv * hv]; c.n_layers],
-            mtp_k: vec![0.0; MAX_SEQ * kv_dim],
-            mtp_v: vec![0.0; MAX_SEQ * kv_dim],
+            mtp_k: vec![0.0; max_seq * kv_dim],
+            mtp_v: vec![0.0; max_seq * kv_dim],
             snap_ssm: vec![Vec::new(); c.n_layers],
             snap_conv: vec![Vec::new(); c.n_layers],
             pos: 0,
+            max_seq,
         }
     }
 
@@ -608,8 +673,11 @@ impl Qwen35 {
     }
 
     /// Batched attention prefill: project q/gate, k, v for all `n` tokens at once
-    /// (weights read once), run the sequential `attn_core` per token (KV cache
-    /// carries), then project the output for all tokens at once. `[n, dim]`.
+    /// (weights read once), then two parallel phases — write every token's
+    /// normed+roped K (and raw V) into its own cache slot, then compute every
+    /// token's causal attention reading the cache immutably. Bit-identical to
+    /// running `attn_core` per token (same per-token FP order; tokens only ever
+    /// read slots the sequential loop had already written).
     fn attn_block_prefill(
         &self,
         w: &AttnW,
@@ -625,28 +693,135 @@ impl Qwen35 {
         let (hd, nh, nkv) = (c.head_dim, c.n_heads, c.n_kv_heads);
         let kv_dim = nkv * hd;
         let qw = nh * hd * 2;
+        let t0 = std::time::Instant::now();
         let mut qfull_all = vec![0.0f32; n * qw];
         w.wq.matvec_batch(gpu, xn, n, &mut qfull_all);
         let mut k_all = vec![0.0f32; n * kv_dim];
         w.wk.matvec_batch(gpu, xn, n, &mut k_all);
         let mut v_all = vec![0.0f32; n * kv_dim];
         w.wv.matvec_batch(gpu, xn, n, &mut v_all);
-        let mut att_all = vec![0.0f32; n * nh * hd];
-        for t in 0..n {
-            // Absolute sequence position, so mid-sequence verify attends correctly.
-            let att = self.attn_core(
-                w,
-                &qfull_all[t * qw..(t + 1) * qw],
-                &k_all[t * kv_dim..(t + 1) * kv_dim],
-                &v_all[t * kv_dim..(t + 1) * kv_dim],
-                st,
-                il,
-                start_pos + t,
-            );
-            att_all[t * nh * hd..(t + 1) * nh * hd].copy_from_slice(&att);
+        ptime::add(&ptime::ATTN_PROJ, t0);
+        let t0 = std::time::Instant::now();
+        // Phase 1: per-token cache slots are disjoint -> tokens parallelize.
+        {
+            let kc = &mut st.k_cache[il][start_pos * kv_dim..(start_pos + n) * kv_dim];
+            kc.par_chunks_mut(kv_dim).enumerate().for_each(|(t, slot)| {
+                let mut k = k_all[t * kv_dim..(t + 1) * kv_dim].to_vec();
+                for h in 0..nkv {
+                    rmsnorm_inplace(&mut k[h * hd..h * hd + hd], &w.k_norm, c.rms_eps);
+                }
+                rope(&mut k, nkv, hd, c.rope_dim, start_pos + t, c.rope_base);
+                slot.copy_from_slice(&k);
+            });
+            st.v_cache[il][start_pos * kv_dim..(start_pos + n) * kv_dim]
+                .copy_from_slice(&v_all);
         }
+        // Phase 2: causal attention for all tokens in parallel (cache is read-only
+        // now; token t reads exactly the 0..=pos slots the sequential loop saw).
+        // Long batches on macOS run it on the GPU (`attn_prefill` kernel, online
+        // softmax — same math, GPU accumulation order); shorter ones and other
+        // platforms keep the parallel CPU loop.
+        #[cfg(target_os = "macos")]
+        if let Some(g) = gpu {
+            if n >= 768 && hd <= 256 && hd % 32 == 0 {
+                // q/gate for all tokens: extract, norm, rope (linear, parallel).
+                let mut q_all = vec![0.0f32; n * nh * hd];
+                let mut gate_all = vec![0.0f32; n * nh * hd];
+                q_all
+                    .par_chunks_mut(nh * hd)
+                    .zip(gate_all.par_chunks_mut(nh * hd))
+                    .enumerate()
+                    .for_each(|(t, (q, gate))| {
+                        let qfull = &qfull_all[t * qw..(t + 1) * qw];
+                        for h in 0..nh {
+                            let base = h * hd * 2;
+                            q[h * hd..h * hd + hd].copy_from_slice(&qfull[base..base + hd]);
+                            gate[h * hd..h * hd + hd]
+                                .copy_from_slice(&qfull[base + hd..base + 2 * hd]);
+                        }
+                        for h in 0..nh {
+                            rmsnorm_inplace(&mut q[h * hd..h * hd + hd], &w.q_norm, c.rms_eps);
+                        }
+                        rope(&mut q[..], nh, hd, c.rope_dim, start_pos + t, c.rope_base);
+                    });
+                let mut att_all = vec![0.0f32; n * nh * hd];
+                g.attn_prefill_into(
+                    &q_all,
+                    &gate_all,
+                    &st.k_cache[il][..(start_pos + n) * kv_dim],
+                    &st.v_cache[il][..(start_pos + n) * kv_dim],
+                    &mut att_all,
+                    hd,
+                    nh,
+                    nkv,
+                    start_pos,
+                    n,
+                );
+                ptime::add(&ptime::ATTN_CORE, t0);
+                let t0 = std::time::Instant::now();
+                let mut result = vec![0.0f32; n * d];
+                w.wo.matvec_batch(gpu, &att_all, n, &mut result);
+                ptime::add(&ptime::ATTN_PROJ, t0);
+                return result;
+            }
+        }
+        let kcache = &st.k_cache[il];
+        let vcache = &st.v_cache[il];
+        let scale = 1.0 / (hd as f32).sqrt();
+        let kv_mul = nh / nkv;
+        let mut att_all = vec![0.0f32; n * nh * hd];
+        att_all
+            .par_chunks_mut(nh * hd)
+            .enumerate()
+            .for_each(|(t, att)| {
+                let pos = start_pos + t;
+                let qfull = &qfull_all[t * qw..(t + 1) * qw];
+                let mut q = vec![0.0f32; nh * hd];
+                let mut gate = vec![0.0f32; nh * hd];
+                for h in 0..nh {
+                    let base = h * hd * 2;
+                    q[h * hd..h * hd + hd].copy_from_slice(&qfull[base..base + hd]);
+                    gate[h * hd..h * hd + hd]
+                        .copy_from_slice(&qfull[base + hd..base + 2 * hd]);
+                }
+                for h in 0..nh {
+                    rmsnorm_inplace(&mut q[h * hd..h * hd + hd], &w.q_norm, c.rms_eps);
+                }
+                rope(&mut q, nh, hd, c.rope_dim, pos, c.rope_base);
+                for h in 0..nh {
+                    let kvh = h / kv_mul;
+                    let qh = &q[h * hd..h * hd + hd];
+                    let mut scores = vec![0.0f32; pos + 1];
+                    for tt in 0..=pos {
+                        let kh =
+                            &kcache[tt * kv_dim + kvh * hd..tt * kv_dim + kvh * hd + hd];
+                        scores[tt] = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    }
+                    let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum = 0.0;
+                    for sc in scores.iter_mut() {
+                        *sc = (*sc - mx).exp();
+                        sum += *sc;
+                    }
+                    let oh = &mut att[h * hd..h * hd + hd];
+                    for tt in 0..=pos {
+                        let vh =
+                            &vcache[tt * kv_dim + kvh * hd..tt * kv_dim + kvh * hd + hd];
+                        let wt = scores[tt] / sum;
+                        for i in 0..hd {
+                            oh[i] += wt * vh[i];
+                        }
+                    }
+                }
+                for i in 0..nh * hd {
+                    att[i] *= 1.0 / (1.0 + (-gate[i]).exp());
+                }
+            });
+        ptime::add(&ptime::ATTN_CORE, t0);
+        let t0 = std::time::Instant::now();
         let mut result = vec![0.0f32; n * d];
         w.wo.matvec_batch(gpu, &att_all, n, &mut result);
+        ptime::add(&ptime::ATTN_PROJ, t0);
         result
     }
 
@@ -797,31 +972,195 @@ impl Qwen35 {
         let d = c.dim;
         let inner = c.inner_size;
         let conv_ch = inner + 2 * c.group_count * c.state_size;
+        let t0 = std::time::Instant::now();
         let mut qkv_all = vec![0.0f32; n * conv_ch];
         w.wqkv.matvec_batch(gpu, xn, n, &mut qkv_all);
         let mut z_all = vec![0.0f32; n * inner];
         w.wz.matvec_batch(gpu, xn, n, &mut z_all);
-        let mut out_all = vec![0.0f32; n * inner];
-        for t in 0..n {
-            let o = self.lin_core(
-                w,
-                &qkv_all[t * conv_ch..(t + 1) * conv_ch],
-                &z_all[t * inner..(t + 1) * inner],
-                &xn[t * d..(t + 1) * d],
-                st,
-                il,
-            );
-            out_all[t * inner..(t + 1) * inner].copy_from_slice(&o);
-            // Verify snapshot: capture this layer's SSM+conv state right after the
-            // confirmed token (t==0), so a rejected draft rolls back with no reprocess.
-            if snap && t == 0 {
-                st.snap_ssm[il].clone_from(&st.ssm[il]);
-                st.snap_conv[il].clone_from(&st.conv[il]);
+        ptime::add(&ptime::LIN_PROJ, t0);
+        let t0 = std::time::Instant::now();
+        // Long prompts take the head-parallel batch core; the snapshot path (MTP
+        // verify, n==2) and tiny batches stay on the proven per-token loop.
+        let out_all = if snap || n < 16 {
+            let mut out_all = vec![0.0f32; n * inner];
+            for t in 0..n {
+                let o = self.lin_core(
+                    w,
+                    &qkv_all[t * conv_ch..(t + 1) * conv_ch],
+                    &z_all[t * inner..(t + 1) * inner],
+                    &xn[t * d..(t + 1) * d],
+                    st,
+                    il,
+                );
+                out_all[t * inner..(t + 1) * inner].copy_from_slice(&o);
+                // Verify snapshot: capture this layer's SSM+conv state right after the
+                // confirmed token (t==0), so a rejected draft rolls back with no reprocess.
+                if snap && t == 0 {
+                    st.snap_ssm[il].clone_from(&st.ssm[il]);
+                    st.snap_conv[il].clone_from(&st.conv[il]);
+                }
             }
-        }
+            out_all
+        } else {
+            self.lin_core_batch(w, &qkv_all, &z_all, xn, st, il, n)
+        };
+        ptime::add(&ptime::LIN_CORE, t0);
+        let t0 = std::time::Instant::now();
         let mut result = vec![0.0f32; n * d];
         w.ssm_out.matvec_batch(gpu, &out_all, n, &mut result);
+        ptime::add(&ptime::LIN_PROJ, t0);
         result
+    }
+
+    /// Batched Gated-DeltaNet core over `n` tokens: bit-identical math to running
+    /// `lin_core` token-by-token, restructured for parallelism. beta/alpha and the
+    /// causal conv are computed for all tokens at once (the conv window reads the
+    /// batch directly — same accumulation order as the carried-state version), then
+    /// each v-head walks the token sequence privately (heads own disjoint state
+    /// blocks), so rayon forks once per layer instead of once per token.
+    #[allow(clippy::too_many_arguments)]
+    fn lin_core_batch(
+        &self,
+        w: &LinW,
+        qkv_all: &[f32],
+        z_all: &[f32],
+        xn: &[f32],
+        st: &mut State,
+        il: usize,
+        n: usize,
+    ) -> Vec<f32> {
+        let c = &self.cfg;
+        let d = c.dim;
+        let hk = c.state_size;
+        let nk = c.group_count;
+        let nv = c.time_step_rank;
+        let inner = c.inner_size;
+        let hv = inner / nv;
+        let conv_ch = inner + 2 * nk * hk;
+        let kk = c.conv_kernel;
+        let (q0, k0, v0) = (0usize, nk * hk, 2 * nk * hk);
+
+        // beta / decay for every token (identical per-token formulas).
+        let mut beta_all = vec![0.0f32; n * nv];
+        let mut decay_all = vec![0.0f32; n * nv];
+        beta_all
+            .par_chunks_mut(nv)
+            .zip(decay_all.par_chunks_mut(nv))
+            .enumerate()
+            .for_each(|(t, (bt, dt))| {
+                let x = &xn[t * d..(t + 1) * d];
+                let b = mm(&w.ssm_beta, x, nv);
+                for h in 0..nv {
+                    bt[h] = 1.0 / (1.0 + (-b[h]).exp());
+                }
+                let alpha = mm(&w.ssm_alpha, x, nv);
+                for h in 0..nv {
+                    let z = alpha[h] + w.ssm_dt[h];
+                    let sp = if z > 20.0 { z } else { (1.0 + z.exp()).ln() };
+                    dt[h] = w.ssm_a[h] * sp;
+                }
+            });
+
+        // Causal conv over the whole batch: token t's window is tokens
+        // t-(kk-1)..=t, read straight from qkv_all (or the carried-in conv state
+        // for the first kk-1 tokens).
+        let init = st.conv[il].clone();
+        let val = |i: isize, ch: usize| -> f32 {
+            if i >= 0 {
+                qkv_all[i as usize * conv_ch + ch]
+            } else {
+                init[ch * (kk - 1) + (i + kk as isize - 1) as usize]
+            }
+        };
+        let mut conv_all = vec![0.0f32; n * conv_ch];
+        conv_all
+            .par_chunks_mut(conv_ch)
+            .enumerate()
+            .for_each(|(t, row)| {
+                for ch in 0..conv_ch {
+                    let mut acc = 0.0;
+                    for j in 0..kk - 1 {
+                        acc += val(t as isize - (kk as isize - 1) + j as isize, ch)
+                            * w.conv1d[ch * kk + j];
+                    }
+                    acc += qkv_all[t * conv_ch + ch] * w.conv1d[ch * kk + (kk - 1)];
+                    row[ch] = silu(acc);
+                }
+            });
+        // Carry the conv state forward: the last kk-1 raw qkv columns.
+        {
+            let cs = &mut st.conv[il];
+            for ch in 0..conv_ch {
+                for s2 in 0..kk - 1 {
+                    cs[ch * (kk - 1) + s2] =
+                        val(n as isize - (kk as isize - 1) + s2 as isize, ch);
+                }
+            }
+        }
+
+        // Each v-head owns its hv*hv state block and walks the tokens privately.
+        let l2 = |s: &[f32]| {
+            let nn = s.iter().map(|x| x * x).sum::<f32>();
+            let inv = 1.0 / (nn + c.rms_eps).sqrt();
+            s.iter().map(|x| x * inv).collect::<Vec<f32>>()
+        };
+        let qscale = 1.0 / (hk as f32).sqrt();
+        let heads_out: Vec<Vec<f32>> = st.ssm[il]
+            .par_chunks_mut(hv * hv)
+            .enumerate()
+            .map(|(hvh, s)| {
+                let khh = hvh % nk;
+                let mut out_h = vec![0.0f32; n * hv];
+                let mut dbuf = vec![0.0f32; hv];
+                let mut obuf = vec![0.0f32; hv];
+                for t in 0..n {
+                    let cv = &conv_all[t * conv_ch..(t + 1) * conv_ch];
+                    let qh: Vec<f32> = l2(&cv[q0 + khh * hk..q0 + khh * hk + hk])
+                        .iter()
+                        .map(|x| x * qscale)
+                        .collect();
+                    let kh = l2(&cv[k0 + khh * hk..k0 + khh * hk + hk]);
+                    let vh = &cv[v0 + hvh * hv..v0 + hvh * hv + hv];
+                    let g = decay_all[t * nv + hvh].exp();
+                    for x in s.iter_mut() {
+                        *x *= g;
+                    }
+                    let kq: f32 = (0..hk).map(|i| kh[i] * qh[i]).sum();
+                    let beta = beta_all[t * nv + hvh];
+                    for j in 0..hv {
+                        let row = &s[j * hv..j * hv + hv];
+                        let sk: f32 = (0..hk).map(|i| row[i] * kh[i]).sum();
+                        let sq: f32 = (0..hk).map(|i| row[i] * qh[i]).sum();
+                        dbuf[j] = beta * (vh[j] - sk);
+                        obuf[j] = sq + dbuf[j] * kq;
+                    }
+                    for i in 0..hv {
+                        let di = dbuf[i];
+                        let si = &mut s[i * hv..i * hv + hv];
+                        for j in 0..hv {
+                            si[j] += di * kh[j];
+                        }
+                    }
+                    let on = rmsnorm(&obuf, &w.ssm_norm, c.rms_eps);
+                    let zh = &z_all[t * inner + hvh * hv..t * inner + hvh * hv + hv];
+                    for j in 0..hv {
+                        out_h[t * hv + j] = on[j] * silu(zh[j]);
+                    }
+                }
+                out_h
+            })
+            .collect();
+        // Transpose head-major -> token-major [n, inner].
+        let mut out_all = vec![0.0f32; n * inner];
+        out_all
+            .par_chunks_mut(inner)
+            .enumerate()
+            .for_each(|(t, row)| {
+                for (hvh, oh) in heads_out.iter().enumerate() {
+                    row[hvh * hv..hvh * hv + hv].copy_from_slice(&oh[t * hv..(t + 1) * hv]);
+                }
+            });
+        out_all
     }
 
     pub fn forward(&self, st: &mut State, token: u32, pos: usize, gpu: Option<&Gpu>) -> Vec<f32> {
@@ -948,7 +1287,9 @@ impl Qwen35 {
     ) -> Vec<f32> {
         let c = &self.cfg;
         let d = c.dim;
+        let tp = std::time::Instant::now();
         let x = self.run_layers(st, x0, n, 0, gpu);
+        ptime::dump(n, tp);
         // Only the last token needs logits.
         let mut xl = x[(n - 1) * d..n * d].to_vec();
         rmsnorm_inplace(&mut xl, &self.output_norm, c.rms_eps);
@@ -1026,11 +1367,62 @@ impl Qwen35 {
     ) -> (Vec<f32>, Vec<f32>) {
         let d = self.cfg.dim;
         let n = ids.len();
+        let tp = std::time::Instant::now();
         let x = self.run_layers(st, x0, n, 0, gpu); // all per-position hiddens
-        // Fill the MTP KV over the prompt: position p attends hidden[p-1] + token[p].
-        for p in 1..n {
-            let _ = self.mtp_fuse_attn(&x[(p - 1) * d..p * d], ids[p], p, st, gpu);
+        // Fill the MTP KV over the prompt: position p fuses hidden[p-1] + token[p].
+        // Only the WRITTEN K/V matter here (`mtp_fuse_attn`'s attention output was
+        // discarded), so the batch path computes exactly the K/V the per-position
+        // loop wrote — fuse/eh_proj/wk/wv as batched matmuls, then a parallel
+        // norm+rope+write into the per-position cache slots — and skips the wasted
+        // wq + attention entirely. Bit-identical cache contents.
+        let t0 = std::time::Instant::now();
+        if n >= 17 {
+            let mtp = self.mtp.as_ref().expect("mtp prefill without an MTP head");
+            let c = &self.cfg;
+            let (hd, nh, nkv) = (c.head_dim, c.n_heads, c.n_kv_heads);
+            let kv_dim = nkv * hd;
+            let m = n - 1; // positions 1..n
+            let mut cat_all = vec![0.0f32; m * 2 * d];
+            cat_all
+                .par_chunks_mut(2 * d)
+                .enumerate()
+                .for_each(|(i, cat)| {
+                    let p = i + 1;
+                    let tokid = ids[p] as usize;
+                    let emb = &self.tok_embd[tokid * d..(tokid + 1) * d];
+                    cat[..d].copy_from_slice(&rmsnorm(emb, &mtp.enorm, c.rms_eps));
+                    cat[d..].copy_from_slice(&rmsnorm(
+                        &x[(p - 1) * d..p * d],
+                        &mtp.hnorm,
+                        c.rms_eps,
+                    ));
+                });
+            let mut cur_all = vec![0.0f32; m * d];
+            mtp.eh_proj.matvec_batch(gpu, &cat_all, m, &mut cur_all);
+            let xn_all: Vec<f32> = self.batched_rmsnorm(&cur_all, &mtp.attn.attn_norm, m, d);
+            let mut k_all = vec![0.0f32; m * kv_dim];
+            mtp.attn.wk.matvec_batch(gpu, &xn_all, m, &mut k_all);
+            let mut v_all = vec![0.0f32; m * kv_dim];
+            mtp.attn.wv.matvec_batch(gpu, &xn_all, m, &mut v_all);
+            st.mtp_k[kv_dim..n * kv_dim]
+                .par_chunks_mut(kv_dim)
+                .enumerate()
+                .for_each(|(i, slot)| {
+                    let mut k = k_all[i * kv_dim..(i + 1) * kv_dim].to_vec();
+                    for h in 0..nkv {
+                        rmsnorm_inplace(&mut k[h * hd..h * hd + hd], &mtp.attn.k_norm, c.rms_eps);
+                    }
+                    rope(&mut k, nkv, hd, c.rope_dim, i + 1, c.rope_base);
+                    slot.copy_from_slice(&k);
+                });
+            st.mtp_v[kv_dim..n * kv_dim].copy_from_slice(&v_all);
+        } else {
+            for p in 1..n {
+                let _ = self.mtp_fuse_attn(&x[(p - 1) * d..p * d], ids[p], p, st, gpu);
+            }
         }
+        ptime::add(&ptime::MTP_KV, t0);
+        ptime::dump(n, tp);
         st.pos = n;
         let hidden = x[(n - 1) * d..n * d].to_vec();
         let logits = self.head(&hidden, gpu);
@@ -1435,11 +1827,13 @@ impl Qwen35 {
                     (&w.post_norm, &w.ffn_gate, &w.ffn_up, &w.ffn_down)
                 }
             };
+            let t0 = std::time::Instant::now();
             let xpn = self.batched_rmsnorm(&x, post, n, d);
             let ffn = self.ffn_prefill(&xpn, fg, fu, fd, n, gpu);
             for i in 0..n * d {
                 x[i] += ffn[i];
             }
+            ptime::add(&ptime::FFN, t0);
         }
         x
     }
@@ -1491,6 +1885,9 @@ pub struct Qwen35Gpu;
 #[cfg(not(target_os = "macos"))]
 impl Qwen35Gpu {
     pub fn new(_gpu: &Gpu, _m: &Qwen35) -> Qwen35Gpu {
+        unreachable!("the qwen35 GPU runner is macOS-only")
+    }
+    pub fn with_ctx(_gpu: &Gpu, _m: &Qwen35, _max_seq: usize) -> Qwen35Gpu {
         unreachable!("the qwen35 GPU runner is macOS-only")
     }
     pub fn forward(&self, _m: &Qwen35, _token: u32, _pos: usize) -> Vec<f32> {
@@ -1590,6 +1987,13 @@ pub struct Qwen35Gpu {
 #[cfg(target_os = "macos")]
 impl Qwen35Gpu {
     pub fn new(gpu: &Gpu, m: &Qwen35) -> Qwen35Gpu {
+        let ctx = resolve_ctx(&m.cfg, None);
+        Self::with_ctx(gpu, m, ctx)
+    }
+
+    /// Resident runner whose KV buffers hold `max_seq` positions (must match the
+    /// CPU `State` it is seeded from via `upload_state`).
+    pub fn with_ctx(gpu: &Gpu, m: &Qwen35, max_seq: usize) -> Qwen35Gpu {
         let device = gpu.device().clone();
         let queue = gpu.queue().clone();
         let lib = gpu.fused_library();
@@ -1670,8 +2074,8 @@ impl Qwen35Gpu {
         for kind in &kinds {
             match kind {
                 BlockKind::Attention => {
-                    kcache.push(nb(MAX_SEQ * kv_dim));
-                    vcache.push(nb(MAX_SEQ * kv_dim));
+                    kcache.push(nb(max_seq * kv_dim));
+                    vcache.push(nb(max_seq * kv_dim));
                     conv_state.push(nb(1));
                     ssm_state.push(nb(1));
                     snap_conv.push(nb(1));
@@ -2838,23 +3242,34 @@ impl ChatSession {
     /// Load a qwen35 GGUF into a ready chat session. `gpu` uses Metal matmuls
     /// (macOS) for the projections; the SSM recurrence runs on CPU.
     pub fn load<S: crate::model::ModelSource>(g: &S, tok: Tokenizer, gpu: bool) -> Result<ChatSession> {
-        let ctx = g
-            .meta_u64("qwen35.context_length")
-            .unwrap_or(32768)
-            .min(32768) as usize;
-        let gpu = if gpu && cfg!(target_os = "macos") {
+        Self::load_with_ctx(g, tok, gpu, None)
+    }
+
+    /// Like `load`, with an explicit context window. `None` = `HOS_CTX` env or
+    /// `DEFAULT_CTX`. The window is clamped to the model's trained
+    /// `context_length`; the KV caches (CPU and resident GPU) are allocated to
+    /// exactly this size, so the session can never claim more context than it
+    /// holds (that mismatch crashed serve on the first long paste).
+    pub fn load_with_ctx<S: crate::model::ModelSource>(
+        g: &S,
+        tok: Tokenizer,
+        gpu: bool,
+        ctx: Option<usize>,
+    ) -> Result<ChatSession> {
+        let gpu = if gpu && cfg!(target_os = "macos") && crate::metal_be::gpu_usable() {
             Some(Gpu::new())
         } else {
             None
         };
         let model = Qwen35::load(g, gpu.as_ref())?;
-        let state = State::new(&model);
+        let ctx = resolve_ctx(&model.cfg, ctx);
+        let state = State::with_ctx(&model, ctx);
         let fam = ChatFamily::detect(&tok, Arch::Qwen35Hybrid);
         let think_close = tok.special_id("</think>");
         // Build the resident-GPU decode runner (macOS+GPU). Prefill stays batched;
         // its state is handed to this runner for faster per-token decode.
         #[cfg(target_os = "macos")]
-        let resident = gpu.as_ref().map(|g| Qwen35Gpu::new(g, &model));
+        let resident = gpu.as_ref().map(|g| Qwen35Gpu::with_ctx(g, &model, ctx));
         Ok(ChatSession {
             model,
             tok,
@@ -2996,6 +3411,16 @@ impl ChatSession {
         (c.dim, c.n_layers, c.n_heads, c.n_kv_heads, self.ctx)
     }
 
+    /// Context window this session allocated (positions the caches hold).
+    pub fn ctx_window(&self) -> usize {
+        self.ctx
+    }
+
+    /// The model's trained context window (upper bound for `--ctx`).
+    pub fn model_ctx(&self) -> usize {
+        self.model.cfg.context_length
+    }
+
     /// Run one assistant turn over `msgs`, streaming reasoning + answer chunks to
     /// `on`. `</think>` is a single atomic token, so the split is exact: everything
     /// before it is `Chunk::Reasoning`, everything after is `Chunk::Answer`. Resets
@@ -3038,9 +3463,34 @@ impl ChatSession {
     ) -> usize {
         let dim = self.model.cfg.dim;
         let n_img = img_emb.map(|e| e.len() / dim).unwrap_or(0);
-        let (ids, img_pos) = self.build_prompt(msgs, think, n_img);
+        let (mut ids, mut img_pos) = self.build_prompt(msgs, think, n_img);
+        // Image pads dropped by the trim below: the surviving pads keep their own
+        // embedding rows (row = img_skip + slot), not the first rows of the image.
+        let mut img_skip = 0usize;
+        // A prompt longer than the cache window would overflow the KV cache in
+        // prefill. Keep the LAST tokens (the recent conversation matters most)
+        // and leave room to generate, instead of aborting the server.
+        let reserve = (self.ctx / 8).clamp(256, 1024).min(self.ctx.saturating_sub(1));
+        let budget = self.ctx - reserve;
+        if ids.len() > budget {
+            let cut = ids.len() - budget;
+            eprintln!(
+                "[qwen35] prompt is {} tokens but the context window holds {}; dropping the oldest {} tokens",
+                ids.len(), self.ctx, cut
+            );
+            ids.drain(..cut);
+            img_skip = img_pos.iter().filter(|&&p| p < cut).count();
+            img_pos.retain_mut(|p| {
+                if *p >= cut {
+                    *p -= cut;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         let stops = chat::stop_ids(&self.tok, self.fam);
-        self.state = State::new(&self.model);
+        self.state = State::with_ctx(&self.model, self.ctx);
         let gpu = self.gpu.as_ref();
 
         // Build the [N, dim] input embeddings: token lookups, with the image
@@ -3051,8 +3501,8 @@ impl ChatSession {
         for (i, &t) in ids.iter().enumerate() {
             if img_slot < img_pos.len() && img_pos[img_slot] == i {
                 let e = img_emb.unwrap();
-                x0[i * dim..i * dim + dim]
-                    .copy_from_slice(&e[img_slot * dim..img_slot * dim + dim]);
+                let row = img_skip + img_slot;
+                x0[i * dim..i * dim + dim].copy_from_slice(&e[row * dim..row * dim + dim]);
                 img_slot += 1;
             } else {
                 let tb = &self.model.tok_embd[t as usize * dim..t as usize * dim + dim];

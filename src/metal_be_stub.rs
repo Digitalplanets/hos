@@ -10,6 +10,11 @@ use crate::model::Model;
 
 const NO_GPU: &str = "the GPU backend is macOS-only; this is a CPU-only build";
 
+/// No Metal off macOS, so the GPU is never usable.
+pub fn gpu_usable() -> bool {
+    false
+}
+
 /// Placeholder for the GPU buffer handle off macOS — never constructed, since the
 /// residency path is gated off. Exists so `Tensor` type-checks unchanged.
 pub type GpuBuf = ();

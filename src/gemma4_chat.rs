@@ -79,7 +79,7 @@ impl Session {
             let tok = GemmaTokenizer::load_from_model_dir(path)?;
             (m, tok)
         };
-        let gpu = if gpu_on {
+        let gpu = if gpu_on && crate::metal_be::gpu_usable() {
             let g = Gpu::new();
             m.upload_to_gpu(&g);
             Some(g)

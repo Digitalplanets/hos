@@ -250,7 +250,8 @@ impl Engine {
         let use_gpu = gpu
             && cfg!(target_os = "macos")
             && model::Arch::detect(src).gpu_supported()
-            && model::gpu_quant_supported(src); // HQ4/MoE have no GPU kernel -> CPU path
+            && model::gpu_quant_supported(src) // HQ4/MoE have no GPU kernel -> CPU path
+            && metal_be::gpu_usable(); // non-32-wide GPUs (Intel Macs) -> CPU path
         let gpu_ctx = if use_gpu {
             Some(metal_be::Gpu::new())
         } else {

@@ -5,7 +5,7 @@
 //! what `ollama` is to `llama.cpp`, except it is a separate binary over the
 //! `hos` *library*, so it does not touch the `hos` engine command at all.
 //!
-//!   flwr run <model> [--gpu] [-p "one-shot prompt"]
+//!   flwr run <model> [--cpu] [--ctx N] [-p "one-shot prompt"]
 //!   flwr serve <model> [--host H] [--port P]
 //!
 //! The model's own chat dialect is detected and applied (HOS ships canned
@@ -46,6 +46,9 @@ struct Opts {
     hide_thinking: bool,
     image: Option<String>,
     mmproj: Option<String>,
+    /// `--ctx N`: attention-cache window for qwen35 sessions (clamped to the
+    /// model's trained context). None = HOS_CTX env or the engine default.
+    ctx: Option<usize>,
 }
 
 impl Opts {
@@ -69,10 +72,10 @@ impl Opts {
 fn usage() -> ! {
     eprintln!("flwr — talk to a model.   Powered by HOS.");
     eprintln!();
-    eprintln!("  flwr run <model> [--cpu] [-p \"prompt\"] [-n N] [--temp T] [--seed S]");
+    eprintln!("  flwr run <model> [--cpu] [--ctx N] [-p \"prompt\"] [-n N] [--temp T] [--seed S]");
     eprintln!("                   [--think] [--effort low|medium|xhigh] [--hide-thinking]");
     eprintln!("                   (reasoning models answer directly by default; --think shows their reasoning)");
-    eprintln!("  flwr serve <model> [--cpu] [--host 127.0.0.1] [--port 11434]");
+    eprintln!("  flwr serve <model> [--cpu] [--ctx N] [--host 127.0.0.1] [--port 11434]");
     eprintln!("  flwr pull <hf-repo|gguf-url> [--revision main] [--name X]");
     eprintln!("  flwr list");
     eprintln!("  flwr show <name>");
@@ -137,6 +140,7 @@ fn parse() -> Opts {
         hide_thinking: false,
         image: None,
         mmproj: None,
+        ctx: None,
     };
     let mut seed_given = false;
     let mut it = std::env::args().skip(1);
@@ -168,6 +172,13 @@ fn parse() -> Opts {
             "--type" | "-t" => o.qtype = it.next().unwrap_or(o.qtype),
             "--awq" => o.awq = true,
             "--gpu" => o.gpu = true,
+            "--ctx" => {
+                o.ctx = it.next().and_then(|v| v.parse().ok());
+                if o.ctx.is_none() {
+                    eprintln!("[flwr] --ctx needs a token count, e.g. --ctx 16384");
+                    std::process::exit(2);
+                }
+            }
             "--cpu" => o.gpu = false,
             "--no-think" | "--no-thinking" => o.no_think = true,
             "--think" | "--thinking" => o.think_on = true,
@@ -195,6 +206,11 @@ fn parse() -> Opts {
     // (It's shown at startup and saved with each chat, so a good reply is reproducible.)
     if !seed_given {
         o.seed = random_seed();
+    }
+    // A GPU HOS's kernels can't run correctly on (e.g. an Intel Mac's AMD GPU)
+    // falls back to CPU here, so the banner and API report the real backend.
+    if o.gpu && !hos::metal_be::gpu_usable() {
+        o.gpu = false;
     }
     o
 }
@@ -915,7 +931,7 @@ fn cmd_run_qwen35(path: &Path, o: &Opts) {
     // GGUF loads through Gguf. ChatSession::load is generic over both.
     let mut sess = if is_qwen35_capsule(path) {
         match hos::hos_capsule::HosSource::open(path) {
-            Ok((src, tok)) => match hos::qwen35::ChatSession::load(&src, tok, o.gpu) {
+            Ok((src, tok)) => match hos::qwen35::ChatSession::load_with_ctx(&src, tok, o.gpu, o.ctx) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("[flwr] load: {e}");
@@ -942,7 +958,7 @@ fn cmd_run_qwen35(path: &Path, o: &Opts) {
                 return;
             }
         };
-        match hos::qwen35::ChatSession::load(&g, tok, o.gpu) {
+        match hos::qwen35::ChatSession::load_with_ctx(&g, tok, o.gpu, o.ctx) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[flwr] load: {e}");
@@ -1240,8 +1256,8 @@ fn qwen35_banner(sess: &hos::qwen35::ChatSession, name: &str, backend: &str) {
             RESET
         ),
         format!(
-            "{}anatomy{}  {}dim {} · {} layers · {}h/{}kv · ctx {}{}",
-            BOLD, RESET, ink(), dim, n_layers, n_heads, n_kv, ctx_len, RESET
+            "{}anatomy{}  {}dim {} · {} layers · {}h/{}kv · ctx {} of {} (--ctx / HOS_CTX){}",
+            BOLD, RESET, ink(), dim, n_layers, n_heads, n_kv, ctx_len, sess.model_ctx(), RESET
         ),
         format!(
             "{}dialect{}  {}{}{}",
@@ -1868,14 +1884,14 @@ fn largest_saved_chat() -> Option<String> {
 fn cmd_serve(o: &Opts) {
     let path = resolve_model(o.model.clone());
     let name = model_name_of(&path);
-    let backend = match serve::Backend::load(&path, o.gpu) {
+    let backend = match serve::Backend::load(&path, o.gpu, o.ctx) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("flwr: could not load model: {e}");
             std::process::exit(1);
         }
     };
-    serve::serve(backend, &name, &o.host, o.port, o.gpu);
+    serve::serve(backend, &name, &o.host, o.port, o.gpu, o.ctx);
 }
 
 /// Build the gemma4 chat backend's options from flwr's `Opts`.

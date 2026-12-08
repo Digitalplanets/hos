@@ -144,7 +144,8 @@ impl Backend {
 
     /// Load a backend for `path`, picking the gemma4 or qwen35 session for those
     /// custom arches and the generic `Engine` for everything else.
-    pub fn load(path: &Path, gpu: bool) -> Result<Backend, String> {
+    /// `ctx`: qwen35 attention-cache window (`--ctx`); other families ignore it.
+    pub fn load(path: &Path, gpu: bool, ctx: Option<usize>) -> Result<Backend, String> {
         // Route BOTH a Gemma-4 HF checkpoint dir AND a native `.hos` gemma4 capsule
         // to the native decoder. `Session::load` dispatches on `is_gemma4_capsule`
         // internally (via `Gemma4::from_capsule`); serve previously only checked the
@@ -160,7 +161,7 @@ impl Backend {
         // attaches the vision tower for the OpenAI image_url path.
         if crate::is_qwen35_capsule(path) {
             let (src, tok) = hos::hos_capsule::HosSource::open(path).map_err(|e| e.to_string())?;
-            let mut s = hos::qwen35::ChatSession::load(&src, tok, gpu).map_err(|e| e.to_string())?;
+            let mut s = hos::qwen35::ChatSession::load_with_ctx(&src, tok, gpu, ctx).map_err(|e| e.to_string())?;
             if let Some(mmp) = crate::find_sibling_mmproj(path) {
                 let mp = std::path::Path::new(&mmp);
                 let attached = if mmp.ends_with(".hos") {
@@ -179,7 +180,7 @@ impl Backend {
         if let Ok(g) = hos::gguf::Gguf::open(path) {
             if hos::model::Arch::detect(&g) == hos::model::Arch::Qwen35Hybrid {
                 let tok = hos::tokenizer::Tokenizer::from_gguf(&g).map_err(|e| e.to_string())?;
-                let mut s = hos::qwen35::ChatSession::load(&g, tok, gpu).map_err(|e| e.to_string())?;
+                let mut s = hos::qwen35::ChatSession::load_with_ctx(&g, tok, gpu, ctx).map_err(|e| e.to_string())?;
                 // Auto-attach the vision tower if a sibling mmproj-*.gguf exists, so
                 // the OpenAI image_url path works out of the box.
                 if let Some(mmp) = crate::find_sibling_mmproj(path) {
@@ -273,7 +274,7 @@ struct ServeStats {
 
 /// Block serving requests until the process is killed. `gpu` is reused when
 /// switching models at runtime.
-pub fn serve(mut backend: Backend, model_name: &str, host: &str, port: u16, gpu: bool) {
+pub fn serve(mut backend: Backend, model_name: &str, host: &str, port: u16, gpu: bool, ctx: Option<usize>) {
     let addr = format!("{host}:{port}");
     let listener = match TcpListener::bind(&addr) {
         Ok(l) => l,
@@ -328,7 +329,7 @@ pub fn serve(mut backend: Backend, model_name: &str, host: &str, port: u16, gpu:
                 }
             }
             Job::Switch { name, reply } => match resolve(&name) {
-                Some(path) => match Backend::load(&path, gpu) {
+                Some(path) => match Backend::load(&path, gpu, ctx) {
                     Ok(nb) => {
                         backend = nb;
                         if let Ok(mut g) = model.lock() {
